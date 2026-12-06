@@ -1,3 +1,4 @@
+#Prototype v1
 # MARS Bitmap Display settings (Default memory configuration)
 # Display width and height: 512 x 512
 # Unit width and height:    4 x 4
