@@ -3,6 +3,7 @@
 # Unit width and height:     4 x 4
 # Base address:              0x10010000 (static data)
 # Connect Bitmap Display and Keyboard and Display MMIO Simulator before running.
+# Type a lowercase move such as e2e4 in the MMIO keyboard text area.
 
 .data 0x10010000
 framebuffer: .space 65536
@@ -24,7 +25,7 @@ sprite_table:
     .word 0, pawn_sprite, rook_sprite, knight_sprite
     .word bishop_sprite, queen_sprite, king_sprite
 
-# Each sprite is 10 x 12. Space is transparent, . is outline, # is fill.
+# Sprites are 10 x 12. Space is transparent, . is outline, # is fill.
 pawn_sprite:
     .ascii "   ....   "
     .ascii "  .####.  "
@@ -114,6 +115,14 @@ invalid_square: .asciiz "Invalid square\n"
 illegal_move:   .asciiz "Illegal move\n"
 white_to_move:  .asciiz "White to move\n"
 black_to_move:  .asciiz "Black to move\n"
+white_in_check: .asciiz "Check on White's king.\n"
+black_in_check: .asciiz "Check on Black's king.\n"
+legal_replies:  .asciiz "Legal replies:"
+still_in_check: .asciiz "Illegal move: your king would still be in check.\n"
+into_check:     .asciiz "Illegal move: this would put your king in check.\n"
+white_wins:     .asciiz "Checkmate. White wins.\n"
+black_wins:     .asciiz "Checkmate. Black wins.\n"
+stalemate:      .asciiz "Stalemate. Draw.\n"
 
 .text
 .globl main
@@ -121,6 +130,31 @@ black_to_move:  .asciiz "Black to move\n"
 main:
     li    $s2, 1               # Side to move: 1 for White, -1 for Black
     jal   render_position
+    nop
+
+analyze_turn:
+    move  $a3, $s2
+    jal   is_in_check
+    nop
+    move  $s3, $v0            # Whether this turn began in check
+    beq   $s3, $zero, scan_turn
+    nop
+
+    la    $a0, white_in_check
+    bgtz  $s2, print_check
+    nop
+    la    $a0, black_in_check
+
+print_check:
+    li    $v0, 4
+    syscall
+
+scan_turn:
+    move  $a3, $s2
+    move  $a2, $s3            # List all replies when in check
+    jal   scan_legal_replies
+    nop
+    beq   $v0, $zero, game_over
     nop
 
 read_move:
@@ -135,11 +169,11 @@ show_turn:
 
     jal   read_square
     nop
-    move  $s0, $v0             # Source index
+    move  $s0, $v0            # Source index
 
     jal   read_square
     nop
-    move  $s1, $v0             # Destination index
+    move  $s1, $v0            # Destination index
 
     bltz  $s0, print_invalid_square
     nop
@@ -165,22 +199,34 @@ show_turn:
     move  $a0, $s0
     move  $a1, $s1
     move  $a3, $s2
-    jal   is_move_valid
+    jal   is_legal_move
     nop
     beq   $v0, $zero, print_illegal_move
+    nop
+    bltz  $v0, print_unsafe_move
     nop
 
     jal   apply_move
     nop
-    subu  $s2, $zero, $s2      # Switch sides after a successful move
+    subu  $s2, $zero, $s2
     jal   render_position
     nop
-    j     read_move
+    j     analyze_turn
+    nop
+
+print_unsafe_move:
+    la    $a0, into_check
+    beq   $s3, $zero, print_move_error
+    nop
+    la    $a0, still_in_check
+    j     print_move_error
     nop
 
 print_illegal_move:
-    li    $v0, 4
     la    $a0, illegal_move
+
+print_move_error:
+    li    $v0, 4
     syscall
     j     read_move
     nop
@@ -191,6 +237,21 @@ print_invalid_square:
     syscall
     j     read_move
     nop
+
+game_over:
+    la    $a0, stalemate
+    beq   $s3, $zero, print_result
+    nop
+    la    $a0, black_wins
+    bgtz  $s2, print_result
+    nop
+    la    $a0, white_wins
+
+print_result:
+    li    $v0, 4
+    syscall
+    li    $v0, 10
+    syscall
 
 # Return one MMIO keyboard character in $v0. Skip whitespace.
 read_key:
@@ -246,9 +307,17 @@ square_done:
     nop
 
 # $a0 = source index, $a1 = destination index, $a3 = side (1 or -1).
-# Return 1 if the piece and path permit the move, or 0 otherwise.
-# Preserves the board and the source, destination, and side arguments.
+# Test piece geometry, occupancy, and path. Preserve the board.
 is_move_valid:
+    move  $t9, $zero          # Normal moves cannot target the enemy king
+    j     validate_geometry
+    nop
+
+# Called only with an occupied enemy king square as the destination.
+attacks_king:
+    li    $t9, 1
+
+validate_geometry:
     move  $v0, $zero
     la    $t0, board_state
     addu  $t1, $t0, $a0
@@ -257,7 +326,7 @@ is_move_valid:
     nop
 
     xor   $t4, $t2, $a3
-    bltz  $t4, move_invalid    # Different signs mean the wrong player
+    bltz  $t4, move_invalid   # Source must belong to the moving side
     nop
 
     addu  $t1, $t0, $a1
@@ -266,13 +335,16 @@ is_move_valid:
     nop
 
     xor   $t4, $t3, $a3
-    bgez  $t4, move_invalid    # Same signs mean a friendly piece
+    bgez  $t4, move_invalid   # Destination contains a friendly piece
     nop
+    bne   $t9, $zero, identify_piece
+    nop
+
     li    $t4, 6
     beq   $t3, $t4, move_invalid
     nop
     li    $t4, -6
-    beq   $t3, $t4, move_invalid  # A king stays on the board
+    beq   $t3, $t4, move_invalid
     nop
 
 identify_piece:
@@ -329,7 +401,6 @@ check_rook_move:
     nop
 
 check_knight_move:
-    # Nonzero distances that sum to three must be 1 and 2.
     beq   $t6, $zero, move_invalid
     nop
     beq   $t7, $zero, move_invalid
@@ -347,14 +418,13 @@ check_queen_move:
     nop
     beq   $t5, $zero, check_sliding_path
     nop
-    # A queen can also use the bishop's diagonal rule.
+
 check_bishop_move:
     bne   $t6, $t7, move_invalid
     nop
 
 check_sliding_path:
     # Index step = 8 * row direction + column direction.
-    # Each direction is -1, 0, or +1.
     move  $a2, $zero
     sra   $t8, $t4, 31
     ori   $t8, $t8, 1
@@ -369,14 +439,12 @@ check_sliding_path:
     j     is_path_clear
     nop
 
-# $t3 is the target piece, $t4 is the row difference, and $t7 is
-# the absolute column difference. The common checks reject friendly pieces.
+# $t3 = target piece, $t4 = row difference, $t7 = absolute column difference.
 check_pawn_move:
-    subu  $t8, $zero, $a3      # Forward row: -1 for White, +1 for Black
+    subu  $t8, $zero, $a3     # Forward row: -1 for White, +1 for Black
     beq   $t3, $zero, check_pawn_advance
     nop
 
-    # A pawn can capture an enemy piece one row and one column away.
     bne   $t4, $t8, move_invalid
     nop
     li    $t9, 1
@@ -397,10 +465,10 @@ check_pawn_advance:
     nop
 
     srl   $t2, $a0, 3
-    li    $t9, 6               # White starts on rank 2
+    li    $t9, 6              # White starts on rank 2
     bgtz  $a3, check_pawn_start_rank
     nop
-    li    $t9, 1               # Black starts on rank 7
+    li    $t9, 1              # Black starts on rank 7
 
 check_pawn_start_rank:
     bne   $t2, $t9, move_invalid
@@ -430,7 +498,7 @@ apply_move:
     nop
 
 # $a0 = source, $a1 = destination, $a2 = signed step.
-# Return 1 if all intermediate squares are empty. Preserve $a0 through $a3.
+# Return 1 if all intermediate squares are empty.
 is_path_clear:
     move  $v0, $zero
     beq   $a2, $zero, path_done
@@ -459,6 +527,213 @@ path_clear:
     li    $v0, 1
 
 path_done:
+    jr    $ra
+    nop
+
+# Return 1 for a legal move, 0 for invalid geometry, or -1 for self-check.
+# Restore both board bytes after trying the move.
+is_legal_move:
+    addiu $sp, $sp, -24
+    sw    $ra, 20($sp)
+    sw    $a0, 16($sp)
+    sw    $a1, 12($sp)
+    sw    $a3, 8($sp)
+
+    jal   is_move_valid
+    nop
+    beq   $v0, $zero, legal_move_return
+    nop
+
+    la    $t0, board_state
+    addu  $t1, $t0, $a0
+    addu  $t2, $t0, $a1
+    lb    $t3, 0($t1)
+    lb    $t4, 0($t2)
+    sw    $t3, 4($sp)
+    sw    $t4, 0($sp)
+
+    jal   apply_move
+    nop
+    lw    $a3, 8($sp)
+    jal   is_in_check
+    nop
+
+    la    $t0, board_state
+    lw    $a0, 16($sp)
+    lw    $a1, 12($sp)
+    addu  $t1, $t0, $a0
+    addu  $t2, $t0, $a1
+    lw    $t3, 4($sp)
+    lw    $t4, 0($sp)
+    sb    $t3, 0($t1)
+    sb    $t4, 0($t2)
+
+    sll   $v0, $v0, 1
+    li    $t0, 1
+    subu  $v0, $t0, $v0       # Convert 0/1 into +1/-1
+
+legal_move_return:
+    lw    $a0, 16($sp)
+    lw    $a1, 12($sp)
+    lw    $a3, 8($sp)
+    lw    $ra, 20($sp)
+    addiu $sp, $sp, 24
+    jr    $ra
+    nop
+
+# $a3 = defending side. Return 1 if its king is attacked.
+# Pinned enemy pieces still attack squares, so use their geometry directly.
+is_in_check:
+    addiu $sp, $sp, -16
+    sw    $ra, 12($sp)
+    sw    $s0, 8($sp)
+    sw    $s1, 4($sp)
+    sw    $s2, 0($sp)
+
+    subu  $s2, $zero, $a3     # Attacking side
+    sll   $t0, $a3, 2
+    sll   $t1, $a3, 1
+    addu  $t0, $t0, $t1      # Signed king code (+6 or -6)
+    la    $t1, board_state
+    move  $s1, $zero
+
+find_checked_king:
+    addu  $t2, $t1, $s1
+    lb    $t3, 0($t2)
+    beq   $t3, $t0, scan_attacks
+    nop
+    addiu $s1, $s1, 1
+    sltiu $t2, $s1, 64
+    bne   $t2, $zero, find_checked_king
+    nop
+
+    li    $v0, 1             # A missing king is an invalid position
+    j     check_return
+    nop
+
+scan_attacks:
+    move  $s0, $zero
+
+next_attacker:
+    move  $a0, $s0
+    move  $a1, $s1
+    move  $a3, $s2
+    jal   attacks_king
+    nop
+    bne   $v0, $zero, check_return
+    nop
+    addiu $s0, $s0, 1
+    sltiu $t0, $s0, 64
+    bne   $t0, $zero, next_attacker
+    nop
+
+check_return:
+    lw    $s2, 0($sp)
+    lw    $s1, 4($sp)
+    lw    $s0, 8($sp)
+    lw    $ra, 12($sp)
+    addiu $sp, $sp, 16
+    jr    $ra
+    nop
+
+# $a3 = side to move, $a2 = 1 to print all replies or 0 to stop at the first.
+# Return 1 if at least one legal reply exists.
+scan_legal_replies:
+    addiu $sp, $sp, -24
+    sw    $ra, 20($sp)
+    sw    $s0, 16($sp)
+    sw    $s1, 12($sp)
+    sw    $s2, 8($sp)
+    sw    $s3, 4($sp)
+    sw    $s4, 0($sp)
+
+    move  $s0, $zero         # Source index
+    move  $s2, $a3           # Side to move
+    move  $s3, $a2           # Whether to print replies
+    move  $s4, $zero         # Whether a reply was found
+
+reply_source:
+    la    $t0, board_state
+    addu  $t0, $t0, $s0
+    lb    $t1, 0($t0)
+    beq   $t1, $zero, next_reply_source
+    nop
+    xor   $t1, $t1, $s2
+    bltz  $t1, next_reply_source
+    nop
+    move  $s1, $zero         # Destination index
+
+reply_destination:
+    move  $a0, $s0
+    move  $a1, $s1
+    move  $a3, $s2
+    jal   is_legal_move
+    nop
+    blez  $v0, next_reply_destination
+    nop
+    beq   $s3, $zero, found_reply
+    nop
+
+    bne   $s4, $zero, print_reply
+    nop
+    li    $v0, 4
+    la    $a0, legal_replies
+    syscall
+    li    $s4, 1
+
+print_reply:
+    li    $v0, 11
+    li    $a0, 32
+    syscall
+    move  $a0, $s0
+    jal   print_square
+    nop
+    move  $a0, $s1
+    jal   print_square
+    nop
+
+next_reply_destination:
+    addiu $s1, $s1, 1
+    sltiu $t0, $s1, 64
+    bne   $t0, $zero, reply_destination
+    nop
+
+next_reply_source:
+    addiu $s0, $s0, 1
+    sltiu $t0, $s0, 64
+    bne   $t0, $zero, reply_source
+    nop
+    beq   $s4, $zero, reply_return
+    nop
+    li    $v0, 11
+    li    $a0, 10
+    syscall
+
+found_reply:
+    li    $s4, 1
+
+reply_return:
+    move  $v0, $s4
+    lw    $s4, 0($sp)
+    lw    $s3, 4($sp)
+    lw    $s2, 8($sp)
+    lw    $s1, 12($sp)
+    lw    $s0, 16($sp)
+    lw    $ra, 20($sp)
+    addiu $sp, $sp, 24
+    jr    $ra
+    nop
+
+# Print the square index in $a0 as two characters, such as e2.
+print_square:
+    srl   $t0, $a0, 3
+    andi  $a0, $a0, 7
+    addiu $a0, $a0, 97
+    li    $v0, 11
+    syscall
+    li    $a0, 56
+    subu  $a0, $a0, $t0
+    syscall
     jr    $ra
     nop
 
@@ -496,13 +771,13 @@ find_sprite:
     addu  $t0, $t0, $t1
     lw    $a0, 0($t0)
 
-    # One chess square right is 64 bytes. One square down is 8192 bytes.
+    # One square right is 64 bytes. One square down is 8192 bytes.
     srl   $t2, $s0, 3
     andi  $t3, $s0, 7
     sll   $t2, $t2, 13
     sll   $t3, $t3, 6
     addu  $t2, $t2, $t3
-    addiu $t2, $t2, 1036       # Center the sprite in its square
+    addiu $t2, $t2, 1036
     la    $a1, framebuffer
     addu  $a1, $a1, $t2
     jal   draw_sprite
@@ -521,13 +796,13 @@ next_square:
     jr    $ra
     nop
 
-# Draw the checkerboard. Each chess square is 16 x 16 bitmap units.
+# Each chess square is 16 x 16 bitmap units.
 draw_board:
     la    $t0, framebuffer
     li    $t1, 0
     li    $t2, 128
-    li    $t3, 0x00F0D9B5      # Light square
-    li    $t4, 0x00B58863      # Dark square
+    li    $t3, 0x00F0D9B5
+    li    $t4, 0x00B58863
 
 draw_row:
     li    $t5, 0
@@ -554,8 +829,8 @@ draw_unit:
 # $a0 = sprite address, $a1 = framebuffer address, $a2 = fill, $a3 = outline.
 draw_sprite:
     li    $t0, 12
-    li    $t4, 32              # ASCII space
-    li    $t5, 35              # ASCII #
+    li    $t4, 32
+    li    $t5, 35
 
 sprite_row:
     move  $t1, $a1
